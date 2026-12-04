@@ -251,6 +251,30 @@ static int cas_list_node_push(struct dentry *dentry, struct list_head *head)
 	return 0;
 }
 
+/*
+ * Pin and return the dentry's inode, or NULL if it is negative.
+ *
+ * Snapshot work drops the parent's lock between finding a child directory
+ * and visiting it, so a concurrent rmdir or rename can detach the inode in
+ * between. dentry_unlink_inode() clears d_inode under d_lock, so taking the
+ * reference under d_lock keeps the inode alive until the caller's iput().
+ */
+static struct inode *cas_dentry_grab_inode(struct dentry *dentry)
+{
+	struct inode *inode;
+
+	spin_lock(&dentry->d_lock);
+	inode = d_inode(dentry);
+	if (inode)
+		ihold(inode);
+	spin_unlock(&dentry->d_lock);
+
+	if (unlikely(!inode))
+		pr_warn_ratelimited("casfs: snapshot skipped negative dentry %pd\n",
+				    dentry);
+	return inode;
+}
+
 static bool cas_dir_dirty_child_locked(struct dentry *dentry)
 {
 	struct dentry *child;
@@ -280,9 +304,21 @@ static int cas_dirty_children_dirs(struct dentry *dentry,
 
 	struct dentry *child;
 	struct cas_node *child_node;
+	struct inode *inode = cas_dentry_grab_inode(dentry);
 
-	if (!inode_trylock_shared(dentry->d_inode))
+	if (unlikely(!inode))
+		return -ENOENT;
+
+	if (!inode_trylock_shared(inode)) {
+		iput(inode);
 		return -EAGAIN;
+	}
+
+	// Removal takes the victim's inode lock, so this is now stable.
+	if (unlikely(d_inode(dentry) != inode)) {
+		err = -ENOENT;
+		goto out;
+	}
 
 	*dirty = false;
 
@@ -306,7 +342,8 @@ static int cas_dirty_children_dirs(struct dentry *dentry,
 	}
 
 out:
-	inode_unlock_shared(dentry->d_inode);
+	inode_unlock_shared(inode);
+	iput(inode);
 	return err;
 }
 
@@ -316,19 +353,24 @@ static void dir_snapshot_offload(struct work_struct *work)
 	struct dir_snapshot_work *dir_work =
 		container_of(work, struct dir_snapshot_work, work);
 	struct list_node *node, *tmp;
+	struct inode *inode;
 
 	list_for_each_entry_safe(node, tmp, &dir_work->head, list) {
 		// Try to recalculate the directory hash in our list, if
 		// the directory contains a dirty sub-directory it will not be
-		// hashed
-		if (inode_trylock_shared(node->dentry->d_inode)) {
-			if (!cas_dir_dirty_child_locked(node->dentry))
+		// hashed. Skip directories removed since they were queued.
+		inode = cas_dentry_grab_inode(node->dentry);
+		if (inode && inode_trylock_shared(inode)) {
+			if (d_inode(node->dentry) == inode &&
+			    !cas_dir_dirty_child_locked(node->dentry))
 				err = cas_dir_recalc(node->dentry);
 
-			inode_unlock_shared(node->dentry->d_inode);
-			if (unlikely(err))
-				goto out;
+			inode_unlock_shared(inode);
 		}
+		if (inode)
+			iput(inode);
+		if (unlikely(err))
+			goto out;
 		// Free item from list event if we didn't get lock, will pick up
 		// next time around
 		cas_free_list_node(node);
@@ -389,6 +431,12 @@ static int cas_get_dirty_leafs(struct dentry *dentry,
 		dirty = false;
 
 		err = cas_dirty_children_dirs(dentry, &head, &dirty);
+		if (unlikely(err == -ENOENT)) {
+			// Removed while queued; nothing left to hash.
+			cas_free_list_node(cur);
+			err = 0;
+			continue;
+		}
 		if (unlikely(err)) {
 			// If we couldn't acquire the lock assume
 			// that it can't be resolved
